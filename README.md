@@ -3,8 +3,11 @@
 Local SQLite storage and historical ingestion for the five-building forecasting
 project. Python 3.12+ is required; the application uses only the standard library.
 
-For a plain-language guide to opening the database and exporting modeling data,
-see [Using the database for modeling](DATABASE_ACCESS.md).
+For the live Azure database, start with
+[Server access and data guide](SERVER_SETUP.md). It covers SSH connection, data
+inspection, CSV downloads, and collector controls.
+For a separate local database, see
+[Using the database for modeling](DATABASE_ACCESS.md).
 
 ## Local setup
 
@@ -115,10 +118,12 @@ Database files, local data, virtual environments, and `.env` files are ignored b
 Git. Commit code and migrations, not runtime database files or API credentials.
 Keep private backups; this initial implementation does not automate backups.
 
-This implementation does not train models, submit forecasts, serve a dashboard,
-or install a background service. Next, build time-aware training examples and a
-baseline hourly prediction/submission job. API behavior is tested using simulated
-responses; live integration requires the private team key.
+The Azure VM runs the collector as a background service; its template and
+operating instructions are in [the server guide](SERVER_SETUP.md). Live demand
+collection and restart recovery have been verified on that VM.
+This implementation does not train models, submit forecasts, or serve a dashboard.
+Next, build time-aware training examples and a baseline hourly prediction and
+submission job. Automated API tests use simulated responses.
 
-Local jobs will only run while this computer is awake and connected. The same
-code can later be installed on a server, with its database on persistent disk.
+Local jobs only run while your computer is awake and connected. The Azure
+collector runs independently, with its database on the VM's persistent disk.

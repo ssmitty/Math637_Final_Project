@@ -1,5 +1,9 @@
 # Using the database for modeling
 
+**For current data from the Azure server, use
+[Server access and data guide](SERVER_SETUP.md).** This page describes a separate
+database on your Mac; it does not automatically synchronize with the server.
+
 This guide is for macOS. You can copy and paste the commands without knowing
 Python or SQL. Run each command in Terminal, then press Enter.
 
