@@ -1,0 +1,28 @@
+[Unit]
+Description=Campus energy data collector
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=900
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=azureuser
+Group=azureuser
+WorkingDirectory=/home/azureuser/Math637_Final_Project
+EnvironmentFile=/home/azureuser/.config/math637/collector.env
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/home/azureuser/Math637_Final_Project/.venv/bin/energy-pipeline --database /home/azureuser/math637-data/energy.sqlite3 collect --loop
+Restart=on-failure
+RestartSec=60
+TimeoutStopSec=45
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/azureuser/math637-data
+
+[Install]
+WantedBy=multi-user.target
