@@ -1,4 +1,4 @@
-"""Commands for local database initialization, import, and inspection."""
+"""Commands for energy data storage, collection, and forecast submission."""
 
 import argparse
 import logging
@@ -11,6 +11,7 @@ from database.storage import connect, initialize, summary
 from energy_pipeline.api import ApiClient, ApiError
 from energy_pipeline.collector import run_collection
 from energy_pipeline.history import import_history
+from energy_pipeline.submissions import run_forecast
 
 LOGGER = logging.getLogger(__name__)
 
@@ -34,6 +35,11 @@ def main() -> int:
                            help="Seconds between cycles (default: 900; minimum: 60)")
     collector.add_argument("--max-pages", type=int, default=100,
                            help="Maximum demand pages per cycle (default: 100)")
+    forecast = commands.add_parser("forecast", help="Prepare a baseline forecast")
+    forecast.add_argument("--submit", action="store_true",
+                          help="Post a real bundle; default is dry-run only")
+    forecast.add_argument("--output", type=Path,
+                          help="Artifact folder; defaults to forecasts beside database")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
     try:
@@ -52,6 +58,9 @@ def main() -> int:
                 args.database, client, loop=args.loop,
                 interval=args.interval, max_pages=args.max_pages,
             )
+        elif args.command == "forecast":
+            client = ApiClient(os.environ.get("ENERGY_API_KEY", ""))
+            run_forecast(args.database, client, submit=args.submit, output=args.output)
         else:
             result = summary(args.database)
             with connect(args.database) as connection:

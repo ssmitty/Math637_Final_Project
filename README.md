@@ -8,6 +8,8 @@ For the live Azure database, start with
 inspection, CSV downloads, and collector controls.
 For a separate local database, see
 [Using the database for modeling](DATABASE_ACCESS.md).
+For baseline previews and the live submission workflow, see
+[Hourly forecast submission guide](FORECAST_SUBMISSIONS.md).
 
 ## Local setup
 
@@ -121,9 +123,11 @@ Keep private backups; this initial implementation does not automate backups.
 The Azure VM runs the collector as a background service; its template and
 operating instructions are in [the server guide](SERVER_SETUP.md). Live demand
 collection and restart recovery have been verified on that VM.
-This implementation does not train models, submit forecasts, or serve a dashboard.
-Next, build time-aware training examples and a baseline hourly prediction and
-submission job. Automated API tests use simulated responses.
+The forecast command prepares a weekly baseline with publication-time checks,
+durable request bundles, and receipt reconciliation. It defaults to dry-run;
+real posting requires `--submit`. The forecast timer template is also dry-run.
+Model training and the dashboard are separate work. Automated API tests use
+simulated responses, so test execution never posts real forecasts.
 
 Local jobs only run while your computer is awake and connected. The Azure
 collector runs independently, with its database on the VM's persistent disk.

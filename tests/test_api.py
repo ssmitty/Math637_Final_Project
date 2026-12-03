@@ -104,3 +104,37 @@ def test_redirects_are_rejected() -> None:
         None, None, 302, "", {}, "https://other"
     )
     assert result is None
+
+
+def test_post_retries_exact_saved_bytes_and_checks_deadline() -> None:
+    client, _, calls = client_for([
+        Response(503, {}, b"{}"), Response(201, {}, b"{}"),
+    ])
+    checks = []
+    body = b'{"saved":"bundle"}'
+    result = client.post_predictions(body, before_send=lambda: checks.append(True))
+    assert result.status == 201
+    assert len(checks) == 2
+    assert all(call.data == body and call.get_method() == "POST" for call in calls)
+    assert calls[0].get_header("Content-type") == "application/json"
+
+
+def test_post_stops_before_network_when_deadline_guard_fails() -> None:
+    client, _, calls = client_for([Response(429, {"Retry-After": "61"}, b"{}")])
+
+    def stop() -> None:
+        raise ValueError("deadline")
+
+    with pytest.raises(ValueError, match="deadline"):
+        client.post_predictions(b"{}", before_send=stop)
+    assert calls == []
+
+
+def test_conflict_code_is_reported_without_retrying() -> None:
+    client, _, calls = client_for([
+        Response(409, {}, b'{"error":{"code":"submission_locked"}}'),
+    ])
+    with pytest.raises(ApiError) as error:
+        client.post_predictions(b"{}", before_send=lambda: None)
+    assert error.value.code == "submission_locked"
+    assert len(calls) == 1

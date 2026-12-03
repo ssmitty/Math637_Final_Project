@@ -1,4 +1,4 @@
-"""Read-only API client with bounded retries and conservative request pacing."""
+"""API client with bounded retries and conservative request pacing."""
 
 from dataclasses import dataclass
 from http.client import HTTPException
@@ -19,10 +19,11 @@ class ApiError(RuntimeError):
     """Safe diagnostic that never includes authorization headers or bodies."""
 
     def __init__(self, message: str, *, retryable: bool = False,
-                 status: int | None = None) -> None:
+                 status: int | None = None, code: str | None = None) -> None:
         super().__init__(message)
         self.retryable = retryable
         self.status = status
+        self.code = code
 
 
 @dataclass(frozen=True)
@@ -83,7 +84,10 @@ class ApiClient:
         self._last_request = self._clock()
 
     def get(self, path: str, params: dict[str, Any] | None = None) -> Response:
-        if path not in ("/v1/observations", "/v1/weather/forecast"):
+        if path not in (
+            "/v1/observations", "/v1/weather/forecast", "/v1/status",
+            "/v1/submissions",
+        ):
             raise ValueError("Unsupported collection endpoint")
         url = BASE_URL + path
         if params:
@@ -93,20 +97,52 @@ class ApiClient:
             "Accept": "application/json",
             "User-Agent": "Math637-energy-pipeline/0.1",
         })
+        return self._request(request, path, (200,))
+
+    def post_predictions(
+        self, body: bytes, *, before_send: Callable[[], None],
+    ) -> Response:
+        """Reuse the caller's saved bytes on every retry; never regenerate them."""
+        if len(body) > 32768:
+            raise ValueError("Forecast bundle exceeds the API body limit")
+        path = "/v1/predictions"
+        request = Request(BASE_URL + path, data=body, method="POST", headers={
+            "Authorization": "Bearer " + self._key,
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "Math637-energy-pipeline/0.1",
+        })
+        return self._request(request, path, (200, 201), before_send=before_send)
+
+    def _request(
+        self, request: Request, path: str, successful: tuple[int, ...],
+        *, before_send: Callable[[], None] | None = None,
+    ) -> Response:
         for attempt in range(self._attempts):
             self._pace()
+            if before_send is not None:
+                before_send()
             retry_after = 0.0
             try:
                 response = self._transport(request, self._timeout)
             except (URLError, TimeoutError, ConnectionError, OSError, HTTPException):
                 failure = ApiError("API connection failed", retryable=True)
             else:
-                if response.status == 200:
+                if response.status in successful:
                     return response
                 retryable = response.status == 429 or 500 <= response.status < 600
+                code = None
+                try:
+                    candidate = json.loads(response.body).get("error", {}).get("code")
+                    if (isinstance(candidate, str) and len(candidate) <= 64
+                            and all(c.isalnum() or c == "_" for c in candidate)):
+                        code = candidate
+                except (ValueError, AttributeError, TypeError):
+                    pass
                 failure = ApiError(
-                    f"API returned HTTP {response.status} for {path}",
-                    retryable=retryable, status=response.status,
+                    f"API returned HTTP {response.status} for {path}"
+                    + (f" ({code})" if code else ""),
+                    retryable=retryable, status=response.status, code=code,
                 )
                 if response.status == 429:
                     headers = {k.lower(): v for k, v in response.headers.items()}

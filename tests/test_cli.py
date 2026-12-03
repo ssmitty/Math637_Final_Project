@@ -27,3 +27,15 @@ def test_missing_key_fails_without_creating_database(tmp_path: Path) -> None:
     assert result.returncode == 1
     assert "Set ENERGY_API_KEY" in result.stderr
     assert not (tmp_path / "data").exists()
+
+
+def test_forecast_requires_key_without_creating_database(tmp_path: Path) -> None:
+    environment = dict(os.environ)
+    environment.pop("ENERGY_API_KEY", None)
+    result = subprocess.run(
+        [sys.executable, "-m", "energy_pipeline.cli", "forecast"],
+        cwd=tmp_path, env=environment, capture_output=True, text=True,
+    )
+    assert result.returncode == 1
+    assert "Set ENERGY_API_KEY" in result.stderr
+    assert not (tmp_path / "data").exists()
