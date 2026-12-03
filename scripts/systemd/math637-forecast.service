@@ -1,0 +1,23 @@
+[Unit]
+Description=Campus energy forecast preview
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=azureuser
+Group=azureuser
+WorkingDirectory=/home/azureuser/Math637_Final_Project
+EnvironmentFile=/home/azureuser/.config/math637/collector.env
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+# Default is dry-run. Add --submit only when enabling real submissions.
+ExecStart=/home/azureuser/Math637_Final_Project/.venv/bin/energy-pipeline --database /home/azureuser/math637-data/energy.sqlite3 forecast
+# Keep mandated Retry-After waits intact. The timer never overlaps this unit.
+TimeoutStartSec=infinity
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/azureuser/math637-data
