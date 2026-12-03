@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "math637-energy-pipeline"
-version = "0.1.0"
+version = "0.2.0"
 description = "Local storage and historical ingestion for campus demand forecasting"
 requires-python = ">=3.12"
 dependencies = []

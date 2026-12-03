@@ -181,6 +181,8 @@ sudo systemctl daemon-reload
 sudo systemctl restart math637-collector
 ```
 
-This service collects data only. Model training, hourly forecast submissions,
-and the dashboard still need implementation. Do not delete the VM or its disk
-when you finish an SSH session; use `exit` instead.
+This service collects data only. A separate forecast job defaults to dry-run;
+see [the forecast submission guide](FORECAST_SUBMISSIONS.md) for previews,
+receipts, and deliberate activation of live posting. Model training and the
+dashboard remain separate work. Do not delete the VM or its disk when you
+finish an SSH session; use `exit` instead.

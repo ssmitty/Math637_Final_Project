@@ -1,0 +1,12 @@
+[Unit]
+Description=Prepare hourly campus energy forecasts before the round deadline
+
+[Timer]
+OnCalendar=*-*-* *:50/2:00 UTC
+AccuracySec=1s
+RandomizedDelaySec=5s
+Persistent=false
+Unit=math637-forecast.service
+
+[Install]
+WantedBy=timers.target
