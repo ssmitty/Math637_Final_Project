@@ -114,6 +114,15 @@ class SnapshotCache:
 
 
 def make_harmonic_ridge_trajectory(
+    
+    database: Path,
+    round_,
+    *,
+    api_payload: dict[str, Any] | None = None,
+    api_provenance: list[dict[str, Any]] | None = None,
+    cache: SnapshotCache | None = None,
+    horizons=TRAJECTORY_HORIZONS,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Generate 168 hourly forecasts for each of the five buildings.
 
     The existing Harmonic Ridge API model is responsible for the
@@ -128,14 +137,6 @@ def make_harmonic_ridge_trajectory(
 
     All forecasts are generated locally. Nothing is submitted to the API.
     """
-    database: Path,
-    round_,
-    *,
-    api_payload: dict[str, Any] | None = None,
-    api_provenance: list[dict[str, Any]] | None = None,
-    cache: SnapshotCache | None = None,
-    horizons=TRAJECTORY_HORIZONS,
-) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Generate dashboard forecasts using the existing Harmonic Ridge model.
 
     If api_payload and api_provenance are supplied, their 6h and 24h
