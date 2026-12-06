@@ -114,7 +114,7 @@ class SnapshotCache:
 
 
 def make_harmonic_ridge_trajectory(
-        """Generate 168 hourly forecasts for each of the five buildings.
+    """Generate 168 hourly forecasts for each of the five buildings.
 
     The existing Harmonic Ridge API model is responsible for the
     authoritative 6-hour and 24-hour predictions.
