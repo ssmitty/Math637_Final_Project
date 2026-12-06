@@ -77,20 +77,29 @@ def make_harmonic_ridge_trajectory(
             valid_idxs = [i for i, ep in enumerate(grid_eps) if ep <= origin_ep]
             pred_idx = valid_idxs[-1] if valid_idxs else None
 
-        # Reuse each historical database snapshot across all horizons/buildings.
         snapshot_cache: dict[str, tuple[
             list[int], dict[str, list[float | None]], list[float | None],
             list[float], list[float],
         ]] = {}
+
+        rolling_cache: dict[tuple[str, str], list[float | None]] = {}
+
         submission_offset = round_.server_time - round_.origin
 
         for building in BUILDINGS:
+            print(f"[trajectory] Starting building: {building}", flush=True)
+
             y = demand_grid.get(building, [])
             rm24 = _rolling_mean_24h(y) if y else []
             only_seasonal = any(s in building.lower() for s in SEASONAL_BUILDINGS)
 
             for horizon in TRAJECTORY_HORIZONS:
-                target_dt = round_.origin + timedelta(hours=horizon)
+                if horizon == TRAJECTORY_HORIZONS[0] or horizon % 24 == 0:
+                    print(
+                        f"[trajectory] {building}: processing horizon {horizon}/168",
+                        flush=True,
+                    )
+                            target_dt = round_.origin + timedelta(hours=horizon)
                 weekly_dt = target_dt - timedelta(days=7)
 
                 # The API horizons are authoritative: copy the exact submitted values.
@@ -192,8 +201,13 @@ def make_harmonic_ridge_trajectory(
                                 continue
 
                             hist_y = hist_demand_grid[building]
-                            hist_rm24 = _rolling_mean_24h(hist_y)
 
+                            cache_key = (historical_cutoff, building)
+                            if cache_key not in rolling_cache:
+                                rolling_cache[cache_key] = _rolling_mean_24h(hist_y)
+                            
+                            hist_rm24 = rolling_cache[cache_key]
+                            
                             x_row, _ = _build_feature_row(
                                 hist_idx, ep, horizon, hist_y, hist_rm24,
                                 hist_temp_grid, hist_nws_epochs, hist_nws_temps,
