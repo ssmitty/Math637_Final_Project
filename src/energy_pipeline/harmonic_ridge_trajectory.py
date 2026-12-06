@@ -170,6 +170,7 @@ def make_harmonic_ridge_trajectory(
                             if historical_cutoff not in snapshot_cache:
                                 if len(snapshot_cache) >= 32:
                                     snapshot_cache.clear()
+                                    rolling_cache.clear()
                                 hist_obs, hist_dem = point_in_time_observations(
                                     connection, historical_cutoff
                                 )
