@@ -7,21 +7,28 @@ trajectory and copies those API anchor values exactly.
 
 No forecasts are submitted from this module.
 """
-
+# bisect_right helps find the most recent historical observation at or before a particular timestamp.
 from bisect import bisect_right
+# Tools for working with timestamps and calculating future forecast times.
 from datetime import UTC, datetime, timedelta
+# Path handles the location of the SQLite database.
 from pathlib import Path
+# Any is used for dictionaries containing different types of values.
 from typing import Any
-
+# Database functions for retrieving historical observations, weather forecasts, and fallback demand values.
 from database.forecasts import (
     baseline_source,
     point_in_time_observations,
     point_in_time_weather_forecasts,
 )
+# Opens the SQLite database connection.
 from database.storage import connect
+# Converts datetime objects into the timestamp format used by the project.
 from energy_pipeline.forecasting import format_time
+# List of the five buildings being forecasted.
 from energy_pipeline.history import BUILDINGS
-
+# Reuse the existing Harmonic Ridge model's constants and helper functions.
+# This keeps the dashboard trajectory consistent with the existing API model.
 from energy_pipeline.harmonic_ridge import (
     MIN_TRAIN_ORIGINS,
     MODEL_VERSION,
@@ -34,8 +41,10 @@ from energy_pipeline.harmonic_ridge import (
     _rolling_mean_24h,
     make_harmonic_ridge_forecast,
 )
-
+# The dashboard needs forecasts for every hour from 1 through 168 (7 days).
 TRAJECTORY_HORIZONS = range(1, 169)
+# The API model already produces these two forecast horizons.
+# The dashboard copies these values instead of calculating them again.
 API_HORIZONS = (6, 24)
 
 
@@ -45,7 +54,12 @@ class SnapshotCache:
     A cache can be shared between calls only when the database contents
     and the historical submission-time offset remain compatible.
     """
+ """Stores historical data snapshots so they do not need to be
+    retrieved and rebuilt repeatedly.
 
+    Each snapshot contains the observations, demand, temperatures,
+    and weather forecasts available at a particular historical cutoff.
+    """
     def __init__(self, max_items: int | None = 32) -> None:
         self.max_items = max_items
         self._items: dict[tuple[str, str], tuple] = {}
@@ -66,19 +80,19 @@ class SnapshotCache:
             return item
 
         self.misses += 1
-
+# Retrieve only observations and demand readings that were available by this historical cutoff.
         obs_rows, dem_rows = point_in_time_observations(
             connection, cutoff
         )
-
+# Convert the retrieved observations into aligned 15-minute grids. Missing readings remain missing instead of being invented.
         grid_eps, demand_grid, temp_grid, _ = _align_15min_grid(
             obs_rows, dem_rows
         )
-
+# Retrieve weather forecasts that were available at the same historical cutoff and organize them into a usable time series.
         nws_epochs, nws_temps = _build_nws_series(
             point_in_time_weather_forecasts(connection, cutoff)
         )
-
+        # Store all the processed historical data together.
         item = (
             grid_eps,
             demand_grid,
@@ -88,7 +102,7 @@ class SnapshotCache:
         )
 
         self._items[key] = item
-
+  # If the cache exceeds its memory limit, remove the oldest snapshot. This keeps memory usage under control.
         if (
             self.max_items is not None
             and len(self._items) > self.max_items
@@ -100,6 +114,20 @@ class SnapshotCache:
 
 
 def make_harmonic_ridge_trajectory(
+        """Generate 168 hourly forecasts for each of the five buildings.
+
+    The existing Harmonic Ridge API model is responsible for the
+    authoritative 6-hour and 24-hour predictions.
+
+    This function generates the remaining dashboard forecasts and
+    copies the API predictions exactly at those two horizons.
+
+    Historical data is processed using point-in-time cutoffs to prevent
+    the model from using information that would not have been available
+    when a historical forecast was originally made.
+
+    All forecasts are generated locally. Nothing is submitted to the API.
+    """
     database: Path,
     round_,
     *,
@@ -140,7 +168,8 @@ def make_harmonic_ridge_trajectory(
         api_payload, api_provenance = make_harmonic_ridge_forecast(
             database, round_
         )
-
+    # Store API predictions in a dictionary using (building, horizon) as the key. 
+    #This makes it easy to retrieve the exact 6h and 24h predictions later.
     api_values = {
         (item["building_id"], int(item["horizon_hours"])): float(
             item["demand_kw"]
@@ -164,7 +193,9 @@ def make_harmonic_ridge_trajectory(
 
     snapshot_cache = cache if cache is not None else SnapshotCache()
     database_key = str(Path(database).resolve())
-
+    # cutoff: the time through which data is allowed to be used.
+    # origin_ep: the forecast origin converted into Unix timestamp seconds.
+    # submission_offset: the difference between server time and forecast origin, used to recreate historical submission-time cutoffs.
     cutoff = format_time(round_.server_time)
     origin_ep = int(round_.origin.timestamp())
     submission_offset = round_.server_time - round_.origin
@@ -179,7 +210,7 @@ def make_harmonic_ridge_trajectory(
         )
         for building in BUILDINGS
     }
-
+        # Start a database transaction for a consistent read of the observations and weather data used in this forecast.
     with connect(database) as connection:
         connection.execute("BEGIN")
 
@@ -195,7 +226,8 @@ def make_harmonic_ridge_trajectory(
         grid_eps, demand_grid, temp_grid, latest_info = (
             _align_15min_grid(obs_rows, dem_rows)
         )
-
+        # Create a lookup dictionary that maps each timestamp to its position in the 15-minute observation grid.
+        # This makes it faster to find the forecast origin.
         ep_to_idx = {
             ep: idx for idx, ep in enumerate(grid_eps)
         }
@@ -218,7 +250,8 @@ def make_harmonic_ridge_trajectory(
         ] = {}
 
         current_rm24: dict[str, list[float | None]] = {}
-
+        # Calculate the current prediction features only once per building and horizon.
+        # These features will be reused when generating the final forecasts.
         if pred_idx is not None:
             for building in BUILDINGS:
                 y = demand_grid.get(building, [])
@@ -245,8 +278,8 @@ def make_harmonic_ridge_trajectory(
                     prediction_features[key] = x_pred
                     seasonal_predictions[key] = seasonal_pred
 
-        # Process one building at a time to avoid retaining the training
-        # matrices for all five buildings simultaneously.
+        # Process one building at a time to avoid retaining the training matrices for all five buildings simultaneously.
+
         for building in BUILDINGS:
             print(
                 f"[trajectory] Starting building: {building}",
@@ -255,7 +288,10 @@ def make_harmonic_ridge_trajectory(
 
             y_now = demand_grid.get(building, [])
             only_seasonal = seasonal_flags[building]
-
+            # Each forecast horizon gets its own training dataset.
+            # train_x stores historical feature rows.
+            # train_y stores the actual demand values corresponding to those feature rows.
+            # Separate datasets are needed because each horizon predicts a different number of hours into the future.
             train_x: dict[int, list] = {
                 horizon: [] for horizon in horizons
             }
@@ -301,7 +337,11 @@ def make_harmonic_ridge_trajectory(
 
                         if y_now[target_idx] is None:
                             continue
-
+                    # A historical example can only be used if its actual target demand has already been observed
+                    # by the current forecast origin.
+                    #
+                    # The 6h and 24h horizons are excluded because those predictions are copied directly from the
+                    # API model rather than retrained here.
                         usable_horizons.append(horizon)
 
                     if not usable_horizons:
