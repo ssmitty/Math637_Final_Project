@@ -152,7 +152,18 @@ def make_harmonic_ridge_trajectory(
 
                         # A training row is usable only when its target is already
                         # observed by the current point-in-time training cutoff.
-                        for idx in range(max(0, pred_idx - hs + 1)):
+
+
+                        history_range = range(max(0, pred_idx - hs + 1))
+                        history_total = len(history_range)
+                        
+                        for loop_count, idx in enumerate(history_range, start=1):
+                            if loop_count % 100 == 0:
+                                print(
+                                    f"[trajectory] {building} horizon {horizon}: "
+                                    f"historical origin {loop_count}/{history_total}",
+                                    flush=True,
+                                )
                             if idx + hs >= len(y):
                                 continue
                             ep = grid_eps[idx]
