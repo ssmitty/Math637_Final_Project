@@ -54,11 +54,11 @@ class SnapshotCache:
     A cache can be shared between calls only when the database contents
     and the historical submission-time offset remain compatible.
     """
- """Stores historical data snapshots so they do not need to be
-    retrieved and rebuilt repeatedly.
-
-    Each snapshot contains the observations, demand, temperatures,
-    and weather forecasts available at a particular historical cutoff.
+    """Stores historical data snapshots so they do not need to be
+        retrieved and rebuilt repeatedly.
+    
+        Each snapshot contains the observations, demand, temperatures,
+        and weather forecasts available at a particular historical cutoff.
     """
     def __init__(self, max_items: int | None = 32) -> None:
         self.max_items = max_items
