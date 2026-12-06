@@ -99,7 +99,7 @@ def make_harmonic_ridge_trajectory(
                         f"[trajectory] {building}: processing horizon {horizon}/168",
                         flush=True,
                     )
-                            target_dt = round_.origin + timedelta(hours=horizon)
+                target_dt = round_.origin + timedelta(hours=horizon)
                 weekly_dt = target_dt - timedelta(days=7)
 
                 # The API horizons are authoritative: copy the exact submitted values.
