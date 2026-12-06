@@ -82,7 +82,6 @@ def make_harmonic_ridge_trajectory(
             list[int], dict[str, list[float | None]], list[float | None],
             list[float], list[float],
         ]] = {}
-        rolling_cache: dict[tuple[str, str], list[float | None]] = {}
         submission_offset = round_.server_time - round_.origin
 
         for building in BUILDINGS:
@@ -160,6 +159,8 @@ def make_harmonic_ridge_trajectory(
                             historical_cutoff = format_time(historical_cutoff_dt)
 
                             if historical_cutoff not in snapshot_cache:
+                                if len(snapshot_cache) >= 32:
+                                    snapshot_cache.clear()
                                 hist_obs, hist_dem = point_in_time_observations(
                                     connection, historical_cutoff
                                 )
@@ -191,10 +192,7 @@ def make_harmonic_ridge_trajectory(
                                 continue
 
                             hist_y = hist_demand_grid[building]
-                            cache_key = (historical_cutoff, building)
-                            if cache_key not in rolling_cache:
-                                rolling_cache[cache_key] = _rolling_mean_24h(hist_y)
-                            hist_rm24 = rolling_cache[cache_key]
+                            hist_rm24 = _rolling_mean_24h(hist_y)
 
                             x_row, _ = _build_feature_row(
                                 hist_idx, ep, horizon, hist_y, hist_rm24,
