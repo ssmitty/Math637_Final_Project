@@ -10,6 +10,7 @@ from database.collection import collection_summary
 from database.storage import connect, initialize, summary
 from energy_pipeline.api import ApiClient, ApiError
 from energy_pipeline.collector import run_collection
+from energy_pipeline.harmonic_ridge import make_harmonic_ridge_forecast
 from energy_pipeline.history import import_history
 from energy_pipeline.submissions import run_forecast
 
@@ -60,7 +61,13 @@ def main() -> int:
             )
         elif args.command == "forecast":
             client = ApiClient(os.environ.get("ENERGY_API_KEY", ""))
-            run_forecast(args.database, client, submit=args.submit, output=args.output)
+            run_forecast(
+                args.database,
+                client,
+                submit=args.submit,
+                output=args.output,
+                predictor=make_harmonic_ridge_forecast,
+            )
         else:
             result = summary(args.database)
             with connect(args.database) as connection:
