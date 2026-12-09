@@ -10,6 +10,8 @@ For a separate local database, see
 [Using the database for modeling](DATABASE_ACCESS.md).
 For baseline previews and the live submission workflow, see
 [Hourly forecast submission guide](FORECAST_SUBMISSIONS.md).
+For the integrated harmonic ridge predictor and measured accuracy, see
+[Model validation and comparison commands](MODEL_VALIDATION.md).
 
 ## Local setup
 
@@ -126,7 +128,9 @@ collection and restart recovery have been verified on that VM.
 The forecast command prepares a weekly baseline with publication-time checks,
 durable request bundles, and receipt reconciliation. It defaults to dry-run;
 real posting requires `--submit`. The forecast timer template is also dry-run.
-Model training and the dashboard are separate work. Automated API tests use
+The optional `--model harmonic-ridge` predictor refits at the decision cutoff;
+weekly remains the default. `backtest` compares both models offline. Dashboard
+integration remains separate work. Automated API tests use
 simulated responses, so test execution never posts real forecasts.
 
 Local jobs only run while your computer is awake and connected. The Azure

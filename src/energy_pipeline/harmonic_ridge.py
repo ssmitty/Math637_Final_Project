@@ -21,7 +21,7 @@ from energy_pipeline.forecasting import (
 )
 from energy_pipeline.history import BUILDINGS
 
-MODEL_VERSION = "harmonic-ridge-nws-v1"
+MODEL_VERSION = "harmonic-ridge-nws-v2"
 STEP_SEC = 900
 SPD = 96
 SPW = 672
@@ -146,9 +146,9 @@ def _build_feature_row(
     temp_grid: list[float | None],
     nws_epochs: list[float],
     nws_temps: list[float],
+    *, grid_start_ep: int,
 ) -> tuple[list[float | None], float | None]:
     """Construct feature vector at grid index `idx` for horizon `horizon_h`."""
-    hs = horizon_h * 4
     target_ep = origin_ep + horizon_h * 3600
     target_dt = datetime.fromtimestamp(target_ep, tz=UTC)
 
@@ -159,12 +159,15 @@ def _build_feature_row(
     r_now = rm24[idx]
     feats.append(r_now)
 
-    k = math.ceil(hs / SPD)
-    s1_shift = k * SPD - hs
-    feats.append(y[idx - s1_shift] if idx >= s1_shift else None)
+    # Seasonal anchors are relative to the target timestamp, not the most
+    # recent observation. A pre-hour decision often has a 15+ minute gap.
+    latest_ep = grid_start_ep + idx * STEP_SEC
+    days_back = max(1, math.ceil((target_ep - latest_ep) / 86400))
+    daily_idx = (target_ep - days_back * 86400 - grid_start_ep) // STEP_SEC
+    feats.append(y[daily_idx] if 0 <= daily_idx <= idx else None)
 
-    s7_shift = SPW - hs
-    seas7 = y[idx - s7_shift] if (0 <= idx - s7_shift < len(y)) else None
+    weekly_idx = (target_ep - 7 * 86400 - grid_start_ep) // STEP_SEC
+    seas7 = y[weekly_idx] if 0 <= weekly_idx <= idx else None
     r_prev = rm24[idx - SPW] if idx >= SPW else None
     if seas7 is not None and r_now is not None and r_prev is not None:
         seas7_adj: float | None = seas7 + (r_now - r_prev)
@@ -253,15 +256,77 @@ def _fit_predict_ridge(
     return y_mean + sum(w * x for w, x in zip(weights, x_std))
 
 
+# Only compact feature vectors are retained. Full historical snapshots are
+# consumed one at a time, shared by all buildings/horizons, and then discarded.
+FeatureRow = list[float | None]
+FeatureCache = dict[tuple[int, str], dict[tuple[str, int], FeatureRow]]
+
+
+def _training_data(
+    connection: sqlite3.Connection,
+    grid_eps: list[int],
+    demand_grid: dict[str, list[float | None]],
+    submission_offset: timedelta,
+    feature_cache: FeatureCache,
+) -> dict[tuple[str, int], tuple[list[FeatureRow], list[float]]]:
+    keys = [(b, h) for b in BUILDINGS if b not in SEASONAL_BUILDINGS
+            for h in (6, 24)]
+    training = {key: ([], []) for key in keys}
+    for idx, ep in enumerate(grid_eps):
+        if ep % 3600:
+            continue
+        usable = [key for key in keys
+                  if idx + key[1] * 4 < len(grid_eps)
+                  and demand_grid[key[0]][idx + key[1] * 4] is not None]
+        if not usable:
+            continue
+        historical_dt = datetime.fromtimestamp(ep, tz=UTC) + submission_offset
+        cutoff = format_time(historical_dt)
+        cache_key = (ep, cutoff)
+        if cache_key not in feature_cache:
+            obs, demand = point_in_time_observations(connection, cutoff)
+            eps, values, temps, _ = _align_15min_grid(obs, demand)
+            nws_eps, nws_temps = _build_nws_series(
+                point_in_time_weather_forecasts(connection, cutoff)
+            )
+            hist_idx = bisect_right(eps, int(historical_dt.timestamp())) - 1
+            features = {}
+            if hist_idx >= 0:
+                for building in BUILDINGS:
+                    if building in SEASONAL_BUILDINGS:
+                        continue
+                    series = values[building]
+                    rolling = _rolling_mean_24h(series)
+                    for horizon in (6, 24):
+                        row, _ = _build_feature_row(
+                            hist_idx, ep, horizon, series, rolling, temps,
+                            nws_eps, nws_temps, grid_start_ep=eps[0],
+                        )
+                        features[(building, horizon)] = row
+            feature_cache[cache_key] = features
+        for key in usable:
+            if key not in feature_cache[cache_key]:
+                continue
+            x, y = training[key]
+            x.append(feature_cache[cache_key][key])
+            y.append(float(demand_grid[key[0]][idx + key[1] * 4]))
+    return training
+
+
 def make_harmonic_ridge_forecast(
-    database: Path, round_: ForecastRound,
+    database: Path, round_: ForecastRound, *,
+    feature_cache: FeatureCache | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Produce a 10-prediction bundle using Harmonic Ridge + NWS + Seasonal Classroom."""
+    """Fit at the decision cutoff and predict the exact 6h/24h target times.
+
+    A shared feature_cache is for repeated backtests on ONE immutable database
+    snapshot only. Live forecasts use a fresh compact cache on every call.
+    """
     predictions: list[dict[str, Any]] = []
     provenance: list[dict[str, Any]] = []
     cutoff = format_time(round_.server_time)
-    round_origin_ep = int(round_.origin.timestamp())
-
+    origin_ep = int(round_.origin.timestamp())
+    cache = feature_cache if feature_cache is not None else {}
     with connect(database) as connection:
         connection.execute("BEGIN")
         nws_epochs, nws_temps = _build_nws_series(
@@ -271,168 +336,57 @@ def make_harmonic_ridge_forecast(
         grid_eps, demand_grid, temp_grid, latest_info = _align_15min_grid(
             obs_rows, dem_rows
         )
-        ep_to_idx = {ep: idx for idx, ep in enumerate(grid_eps)}
-
-        # Cache historical snapshots so each pseudo-submission time is queried once.
-        # Each snapshot contains only data that would have been available then.
-        historical_snapshot_cache: dict[str, tuple[
-            list[int], dict[str, list[float | None]], list[float | None],
-            list[float], list[float],
-        ]] = {}
-        submission_offset = round_.server_time - round_.origin
-
+        training = _training_data(
+            connection, grid_eps, demand_grid,
+            round_.server_time - round_.origin, cache,
+        )
+        pred_idx = bisect_right(grid_eps, origin_ep) - 1
         for building in BUILDINGS:
-            y = demand_grid.get(building, [])
-            rm24 = _rolling_mean_24h(y) if y else []
-            only_seas = any(s in building.lower() for s in SEASONAL_BUILDINGS)
-
+            y = demand_grid[building]
+            rm24 = _rolling_mean_24h(y)
             for horizon in (6, 24):
                 target_dt = round_.origin + timedelta(hours=horizon)
-                weekly_dt = target_dt - timedelta(days=7)
-                source_row, base_method = baseline_source(
-                    connection, building, format_time(weekly_dt), cutoff
+                source, base_method = baseline_source(
+                    connection, building,
+                    format_time(target_dt - timedelta(days=7)), cutoff,
                 )
-                fallback_kw = float(source_row["demand_kw"])
-                latest_cursor = (
-                    latest_info[building][1]
-                    if building in latest_info
-                    else int(source_row["cursor"])
-                )
-
-                pred_idx = ep_to_idx.get(round_origin_ep)
-                if pred_idx is None and grid_eps:
-                    valid_idxs = [
-                        i for i, ep in enumerate(grid_eps) if ep <= round_origin_ep
-                    ]
-                    pred_idx = valid_idxs[-1] if valid_idxs else None
-
-                if pred_idx is None:
-                    pred_kw = round(fallback_kw, 2)
-                    method = f"fallback-{base_method}"
-                else:
-                    x_pred, seas7_adj_pred = _build_feature_row(
-                        pred_idx,
-                        round_origin_ep,
-                        horizon,
-                        y,
-                        rm24,
-                        temp_grid,
-                        nws_epochs,
-                        nws_temps,
+                raw_kw = float(source["demand_kw"])
+                method = f"fallback-{base_method}"
+                source_cursor = int(source["cursor"])
+                if pred_idx >= 0:
+                    x_pred, seasonal = _build_feature_row(
+                        pred_idx, origin_ep, horizon, y, rm24, temp_grid,
+                        nws_epochs, nws_temps, grid_start_ep=grid_eps[0],
                     )
-                    if only_seas:
-                        raw_kw = (
-                            seas7_adj_pred
-                            if seas7_adj_pred is not None
-                            else fallback_kw
-                        )
-                        pred_kw = round(max(0.0, min(100000.0, raw_kw)), 2)
-                        method = "level-adj-7d-seasonal"
+                    if building in SEASONAL_BUILDINGS:
+                        if seasonal is not None:
+                            raw_kw = seasonal
+                            method = "level-adj-7d-seasonal"
+                            source_cursor = latest_info[building][1]
                     else:
-                        hs = horizon * 4
-                        x_train: list[list[float | None]] = []
-                        y_train: list[float] = []
-                        for idx in range(pred_idx - hs + 1):
-                            if idx + hs >= len(y):
-                                continue
-                            ep = grid_eps[idx]
-                            if ep % 3600 != 0:
-                                continue
-
-                            # The label is the later-observed demand value. It is
-                            # allowed because it is already known by the current
-                            # model-training cutoff (the current point-in-time query).
-                            yt = y[idx + hs]
-                            if yt is None:
-                                continue
-
-                            # Recreate the information available when this historical
-                            # forecast would have been submitted. Preserve the same
-                            # time offset between server_time and forecast origin.
-                            historical_cutoff_dt = (
-                                datetime.fromtimestamp(ep, tz=UTC) + submission_offset
-                            )
-                            historical_cutoff = format_time(historical_cutoff_dt)
-
-                            if historical_cutoff not in historical_snapshot_cache:
-                                hist_obs, hist_dem = point_in_time_observations(
-                                    connection, historical_cutoff
-                                )
-                                hist_grid_eps, hist_demand_grid, hist_temp_grid, _ = (
-                                    _align_15min_grid(hist_obs, hist_dem)
-                                )
-                                hist_nws_epochs, hist_nws_temps = _build_nws_series(
-                                    point_in_time_weather_forecasts(
-                                        connection, historical_cutoff
-                                    )
-                                )
-                                historical_snapshot_cache[historical_cutoff] = (
-                                    hist_grid_eps,
-                                    hist_demand_grid,
-                                    hist_temp_grid,
-                                    hist_nws_epochs,
-                                    hist_nws_temps,
-                                )
-
-                            (
-                                hist_grid_eps,
-                                hist_demand_grid,
-                                hist_temp_grid,
-                                hist_nws_epochs,
-                                hist_nws_temps,
-                            ) = historical_snapshot_cache[historical_cutoff]
-
-                            # The forecast origin itself may be newer than the last
-                            # available observation (for example, a submission 5 min
-                            # before the hourly origin). Use the latest known grid row.
-                            hist_idx = bisect_right(hist_grid_eps, int(historical_cutoff_dt.timestamp())) - 1
-                            if hist_idx < 0 or building not in hist_demand_grid:
-                                continue
-
-                            hist_y = hist_demand_grid[building]
-                            hist_rm24 = _rolling_mean_24h(hist_y)
-                            xr, _ = _build_feature_row(
-                                hist_idx,
-                                ep,
-                                horizon,
-                                hist_y,
-                                hist_rm24,
-                                hist_temp_grid,
-                                hist_nws_epochs,
-                                hist_nws_temps,
-                            )
-                            x_train.append(xr)
-                            y_train.append(yt)
-
+                        x_train, y_train = training[(building, horizon)]
                         if len(x_train) >= MIN_TRAIN_ORIGINS:
                             raw_kw = _fit_predict_ridge(
                                 x_train, y_train, x_pred, alpha=RIDGE_ALPHA
                             )
-                            pred_kw = round(max(0.0, min(100000.0, raw_kw)), 2)
                             method = f"harmonic-ridge-nws(n={len(x_train)})"
+                            source_cursor = latest_info[building][1]
                         else:
-                            pred_kw = round(fallback_kw, 2)
-                            method = f"fallback-{base_method}(n={len(x_train)})"
-
+                            method += f"(n={len(x_train)})"
+                if not math.isfinite(raw_kw):
+                    raise ValueError("Model produced a non-finite prediction")
                 prediction = {
-                    "building_id": building,
-                    "horizon_hours": horizon,
-                    "demand_kw": pred_kw,
+                    "building_id": building, "horizon_hours": horizon,
+                    "demand_kw": round(max(0.0, min(100000.0, raw_kw)), 2),
                 }
                 predictions.append(prediction)
-                provenance.append(
-                    {
-                        **prediction,
-                        "target_time": format_time(target_dt),
-                        "source_cursor": latest_cursor,
-                        "source_method": method,
-                    }
-                )
-
+                provenance.append({
+                    **prediction, "target_time": format_time(target_dt),
+                    "source_cursor": source_cursor, "source_method": method,
+                })
     payload = {
         "origin_time": format_time(round_.origin),
-        "model_version": MODEL_VERSION,
-        "predictions": predictions,
+        "model_version": MODEL_VERSION, "predictions": predictions,
     }
     validate_bundle(payload)
     return payload, provenance

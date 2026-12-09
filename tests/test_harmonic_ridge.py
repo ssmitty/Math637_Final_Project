@@ -128,3 +128,71 @@ def test_harmonic_ridge_sparse_history_fallback(tmp_path: Path) -> None:
         p["source_method"] for p in provenance if p["building_id"] == "laboratory"
     ]
     assert all(m.startswith("fallback-") for m in lab_methods)
+
+
+def test_seasonal_anchors_use_target_not_latest_reading() -> None:
+    from energy_pipeline.harmonic_ridge import _build_feature_row
+
+    start = datetime(2026, 11, 1, tzinfo=UTC)
+    origin = start + timedelta(days=10, hours=12)
+    for delay in (15, 30, 60):
+        latest = origin - timedelta(minutes=delay)
+        idx = int((latest - start).total_seconds() / 900)
+        y = [float(i) for i in range(idx + 1)]
+        for horizon in (6, 24, 168):
+            row, seasonal = _build_feature_row(
+                idx, int(origin.timestamp()), horizon, y, [0.] * len(y),
+                [10.] * len(y), [], [], grid_start_ep=int(start.timestamp()),
+            )
+            expected = int((origin + timedelta(hours=horizon, days=-7)
+                            - start).total_seconds() / 900)
+            expected_value = float(expected) if expected <= idx else None
+            target = origin + timedelta(hours=horizon)
+            days_back = math.ceil((target - latest).total_seconds() / 86400)
+            daily_idx = int((target - timedelta(days=days_back) - start).total_seconds() / 900)
+            assert row[-7] == float(daily_idx)
+            assert row[-6] == expected_value
+            assert seasonal == expected_value
+
+
+def test_late_published_demand_and_weather_cannot_change_prediction(tmp_path: Path) -> None:
+    db = tmp_path / "late.sqlite3"
+    origin = _seed_history(db, hours=96)
+    cutoff = origin - timedelta(minutes=10)
+    round_ = ForecastRound(origin, origin - timedelta(minutes=15), origin, cutoff, True)
+    # A timestamp before the cutoff does not make a late publication usable.
+    with connect(db) as connection:
+        connection.execute(
+            "UPDATE observations SET published_at_utc = ? WHERE cursor = ?",
+            (format_time(origin + timedelta(hours=1)), 96 * 4 - 1),
+        )
+    before, _ = make_harmonic_ridge_forecast(db, round_)
+    with connect(db) as connection:
+        connection.execute("UPDATE demand_readings SET demand_kw = 99999 WHERE cursor = ?",
+                           (96 * 4 - 1,))
+        connection.execute(
+            "INSERT INTO weather_forecasts VALUES (?, ?, ?, ?, ?, ?)",
+            ("future", format_time(origin), format_time(origin), "nws",
+             format_time(origin), b"{}"),
+        )
+        connection.execute("INSERT INTO weather_forecast_periods VALUES (?, ?, ?)",
+                           ("future", format_time(origin + timedelta(hours=6)), 99.))
+    after, _ = make_harmonic_ridge_forecast(db, round_)
+    assert after == before
+
+
+def test_compact_cached_features_match_fresh_forecast(tmp_path: Path) -> None:
+    db = tmp_path / "cache.sqlite3"
+    origin = _seed_history(db, hours=96)
+    round_ = ForecastRound(origin, origin - timedelta(minutes=15), origin,
+                           origin - timedelta(minutes=10), True)
+    cache = {}
+    expected, _ = make_harmonic_ridge_forecast(db, round_)
+    cached, _ = make_harmonic_ridge_forecast(db, round_, feature_cache=cache)
+    assert cached == expected
+    assert cache
+    # Cache storage grows by fixed-size feature rows, not copies of all history.
+    assert all(len(features) <= 8 for features in cache.values())
+    assert all(len(row) == 43 for features in cache.values() for row in features.values())
+    repeated, _ = make_harmonic_ridge_forecast(db, round_, feature_cache=cache)
+    assert repeated == expected

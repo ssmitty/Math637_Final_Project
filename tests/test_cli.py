@@ -39,3 +39,20 @@ def test_forecast_requires_key_without_creating_database(tmp_path: Path) -> None
     assert result.returncode == 1
     assert "Set ENERGY_API_KEY" in result.stderr
     assert not (tmp_path / "data").exists()
+
+
+def test_forecast_model_selection_preserves_weekly_default(monkeypatch, tmp_path: Path) -> None:
+    from energy_pipeline import cli
+    from energy_pipeline.forecasting import make_baseline
+    from energy_pipeline.harmonic_ridge import make_harmonic_ridge_forecast
+
+    selected = []
+    monkeypatch.setenv("ENERGY_API_KEY", "test-only")
+    monkeypatch.setattr(cli, "run_forecast", lambda *args, **kwargs: selected.append(kwargs))
+    for options in ([], ["--model", "harmonic-ridge"]):
+        monkeypatch.setattr(sys, "argv", ["energy-pipeline", "--database",
+                                        str(tmp_path / "test.sqlite3"), "forecast", *options])
+        assert cli.main() == 0
+    assert selected[0]["predictor"] is make_baseline
+    assert selected[1]["predictor"] is make_harmonic_ridge_forecast
+    assert all(option["submit"] is False for option in selected)

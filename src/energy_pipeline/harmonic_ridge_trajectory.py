@@ -274,6 +274,7 @@ def make_harmonic_ridge_trajectory(
                         temp_grid,
                         nws_epochs,
                         nws_temps,
+                        grid_start_ep=grid_eps[0],
                     )
 
                     prediction_features[key] = x_pred
@@ -399,6 +400,7 @@ def make_harmonic_ridge_trajectory(
                             hist_temp_grid,
                             hist_nws_epochs,
                             hist_nws_temps,
+                            grid_start_ep=hist_grid_eps[0],
                         )
 
                         target_idx = idx + horizon * 4
