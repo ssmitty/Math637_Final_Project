@@ -116,3 +116,39 @@ def accept_bundle(database: Path, bundle_id: int, receipt: dict[str, Any]) -> No
             (json.dumps(receipt, sort_keys=True, allow_nan=False),
              str(receipt["submission_id"]), receipt["submitted_at"], bundle_id),
         )
+
+
+def point_in_time_observations(
+    connection: sqlite3.Connection, cutoff: str,
+) -> tuple[list[sqlite3.Row], list[sqlite3.Row]]:
+    """Return scorable observations and demand readings published at or before cutoff."""
+    obs_rows = connection.execute(
+        "SELECT cursor, timestamp_utc, temperature_c "
+        "FROM observations "
+        "WHERE published_at_utc <= ? AND timestamp_utc <= ? AND scorable = 1 "
+        "ORDER BY timestamp_utc ASC",
+        (cutoff, cutoff),
+    ).fetchall()
+    dem_rows = connection.execute(
+        "SELECT d.building_id, o.timestamp_utc, d.demand_kw, o.cursor "
+        "FROM observations AS o "
+        "JOIN demand_readings AS d ON d.cursor = o.cursor "
+        "WHERE o.published_at_utc <= ? AND o.timestamp_utc <= ? AND o.scorable = 1 "
+        "ORDER BY o.timestamp_utc ASC",
+        (cutoff, cutoff),
+    ).fetchall()
+    return obs_rows, dem_rows
+
+
+def point_in_time_weather_forecasts(
+    connection: sqlite3.Connection, cutoff: str,
+) -> list[sqlite3.Row]:
+    """Return NWS forecast periods received at or before cutoff."""
+    return connection.execute(
+        "SELECT p.valid_at_utc, p.temperature_c "
+        "FROM weather_forecast_periods AS p "
+        "JOIN weather_forecasts AS f ON f.forecast_id = p.forecast_id "
+        "WHERE f.received_at_utc <= ? AND p.temperature_c IS NOT NULL "
+        "ORDER BY p.valid_at_utc ASC, f.received_at_utc ASC, f.forecast_id ASC",
+        (cutoff,),
+    ).fetchall()

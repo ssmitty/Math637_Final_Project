@@ -66,6 +66,13 @@ The command checks the live API schedule but sends no predictions. A preview can
 be prepared before the submission window opens. Its saved source readings only
 use information available at the API's returned server time.
 
+## Optional harmonic ridge predictor
+
+Use `energy-pipeline forecast --model harmonic-ridge` for a model preview.
+Weekly remains the default. See [model validation](MODEL_VALIDATION.md) for
+accuracy, memory measurements, and offline comparisons. Existing bundles for
+the same round/mode remain immutable when changing predictors.
+
 ## Enable real submissions deliberately
 
 Review the ten preview values, source choices, logs, and schedule first.
