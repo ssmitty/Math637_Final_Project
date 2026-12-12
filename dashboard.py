@@ -1,13 +1,12 @@
-import streamlit as st
-import pandas as pd
-import numpy as np
-import plotly.graph_objects as go
-import sqlite3
 import os
+import sqlite3
+from collections import deque
+from contextlib import closing
 from pathlib import Path
 
-
-# 1. Dashboard configuration
+import pandas as pd
+import plotly.graph_objects as go
+import streamlit as st
 
 st.set_page_config(
     page_title="UD Energy Forecasting",
@@ -15,9 +14,21 @@ st.set_page_config(
     layout="wide"
 )
 
+# Configuration
+
 DB_PATH = Path(os.getenv(
     "ENERGY_DB_PATH",
     str(Path(__file__).parent / "data" / "energy.sqlite3")
+))
+
+FORECAST_PATH = Path(os.getenv(
+    "ENERGY_FORECAST_PATH",
+    str(DB_PATH.parent / "model_forecast.csv")
+))
+
+LOG_PATH = Path(os.getenv(
+    "ENERGY_COLLECTION_LOG_PATH",
+    str(DB_PATH.parent / "collector-errors.log")
 ))
 
 BUILDINGS = {
@@ -25,42 +36,38 @@ BUILDINGS = {
     "Building X": "laboratory",
     "Morris Library": "library",
     "Lil Bob Gym": "recreation",
-    "Brown Hall": "residence"
+    "Brown Hall": "residence",
 }
 
-BLUE = "#00539F"
-GOLD = "#FFD200"
+NAMES = {value: name for name, value in BUILDINGS.items()}
+BLUE, GOLD = "#00539F", "#FFD200"
 
 
-# 2. Load database
+# Load database
 
 @st.cache_data(ttl=60)
 def load_data():
 
-    with sqlite3.connect(
+    with closing(sqlite3.connect(
         DB_PATH.resolve().as_uri() + "?mode=ro",
         uri=True
-    ) as conn:
+    )) as conn:
+
+        conn.execute("BEGIN")
 
         actual = pd.read_sql_query("""
-            SELECT timestamp_utc, building_id,
-                   demand_kw, scorable
+            SELECT timestamp_utc, building_id, demand_kw, scorable
             FROM training_observations
         """, conn)
 
         accepted = pd.read_sql_query("""
-            SELECT b.origin_time_utc,
-                   b.submitted_at_utc,
-                   b.model_version,
-                   v.building_id,
-                   v.horizon_hours,
-                   v.target_time_utc,
-                   v.demand_kw AS predicted_kw
+            SELECT b.origin_time_utc, b.submitted_at_utc,
+                   v.building_id, v.horizon_hours,
+                   v.target_time_utc, v.demand_kw AS predicted_kw
             FROM forecast_bundles b
             JOIN forecast_values v
                 ON b.bundle_id = v.bundle_id
-            WHERE b.mode = 'live'
-                AND b.state = 'accepted'
+            WHERE b.mode = 'live' AND b.state = 'accepted'
         """, conn)
 
         errors = pd.read_sql_query("""
@@ -68,191 +75,217 @@ def load_data():
             FROM submission_attempts
             WHERE error IS NOT NULL
             ORDER BY started_at_utc DESC
-            LIMIT 5
+            LIMIT 10
+        """, conn)
+
+        collection = pd.read_sql_query("""
+            SELECT cursor, updated_at_utc
+            FROM collection_state
+            WHERE stream = 'campus-energy-observations'
         """, conn)
 
     actual["timestamp_utc"] = pd.to_datetime(
         actual["timestamp_utc"], utc=True
     )
 
-    for column in [
+    for col in (
         "origin_time_utc",
         "target_time_utc",
         "submitted_at_utc"
-    ]:
-        accepted[column] = pd.to_datetime(
-            accepted[column], utc=True
-        )
+    ):
+        accepted[col] = pd.to_datetime(accepted[col], utc=True)
 
-    return actual, accepted, errors
+    return actual, accepted, errors, collection
 
 
-# 3. Demonstration data
+# Load model forecasts
 
-@st.cache_data(ttl=60)
-def demo_data():
+def load_forecasts(building, hours, now):
 
-    rng = np.random.default_rng(42)
-
-    times = pd.date_range(
-        end=pd.Timestamp.now(tz="UTC").floor("h"),
-        periods=14 * 24,
-        freq="h"
-    )
-
-    actual_frames = []
-    forecast_frames = []
-
-    for i, building in enumerate(BUILDINGS.values()):
-
-        demand = (
-            100 + 40 * i
-            + 25 * np.sin(np.arange(len(times)) * 2 * np.pi / 24)
-            + rng.normal(0, 5, len(times))
-        )
-
-        actual_frames.append(pd.DataFrame({
-            "timestamp_utc": times,
-            "building_id": building,
-            "demand_kw": demand,
-            "scorable": 1
-        }))
-
-        for hours in [6, 24]:
-
-            forecast_frames.append(pd.DataFrame({
-                "building_id": building,
-                "horizon_hours": hours,
-                "target_time_utc": times,
-                "origin_time_utc": times - pd.Timedelta(hours=hours),
-                "submitted_at_utc": (
-                    times - pd.Timedelta(hours=hours, minutes=5)
-                ),
-                "model_version": "Demonstration",
-                "predicted_kw": demand + rng.normal(
-                    0, 5 if hours == 6 else 10, len(times)
-                )
-            }))
-
-    return (
-        pd.concat(actual_frames, ignore_index=True),
-        pd.concat(forecast_frames, ignore_index=True),
-        pd.DataFrame(columns=["started_at_utc", "error"])
-    )
-
-
-# 4. Load extended model forecasts
-# Expected columns:
-# building_id, target_time_utc, predicted_kw
-
-def load_model_forecast():
-
-    path = Path(os.getenv(
-        "ENERGY_FORECAST_PATH",
-        str(DB_PATH.parent / "model_forecast.csv")
-    ))
-
-    if not path.exists():
+    if not FORECAST_PATH.is_file():
         return pd.DataFrame()
 
-    forecast = pd.read_csv(path)
+    forecasts = pd.read_csv(FORECAST_PATH)
 
-    forecast["target_time_utc"] = pd.to_datetime(
-        forecast["target_time_utc"], utc=True
+    forecasts["target_time_utc"] = pd.to_datetime(
+        forecasts["target_time_utc"], utc=True
     )
 
-    return forecast
+    forecasts["origin_time_utc"] = pd.to_datetime(
+        forecasts["origin_time_utc"], utc=True
+    )
+
+    forecasts["horizon_hours"] = pd.to_numeric(
+        forecasts["horizon_hours"]
+    )
+
+    forecasts = forecasts[
+        (forecasts["building_id"] == building)
+        & forecasts["horizon_hours"].between(1, hours)
+        & (forecasts["target_time_utc"] >= now)
+    ]
+
+    if not forecasts.empty:
+        latest_origin = forecasts["origin_time_utc"].max()
+
+        forecasts = forecasts[
+            forecasts["origin_time_utc"] == latest_origin
+        ]
+
+    return forecasts.sort_values("target_time_utc")
 
 
-# 5. Calculate forecast accuracy
+# Calculate accuracy and submission coverage
 
-def evaluate_forecasts(actual, accepted, now):
+def evaluate(actual, accepted, now):
 
     start = now - pd.Timedelta(days=7)
-
-    recent = accepted[
-        (accepted["origin_time_utc"] >= start)
-        & (accepted["origin_time_utc"] <= now)
-    ]
 
     scorable = actual[
         (actual["scorable"] == 1)
         & (actual["timestamp_utc"] <= now)
+        & (
+            actual["timestamp_utc"]
+            == actual["timestamp_utc"].dt.floor("h")
+        )
+    ][["building_id", "timestamp_utc", "demand_kw"]].dropna()
+
+    eligible = []
+
+    for hours in (6, 24):
+
+        targets = scorable.rename(columns={
+            "timestamp_utc": "target_time_utc"
+        }).copy()
+
+        targets["horizon_hours"] = hours
+
+        targets["origin_time_utc"] = (
+            targets["target_time_utc"]
+            - pd.Timedelta(hours=hours)
+        )
+
+        eligible.append(
+            targets[
+                targets["origin_time_utc"].between(start, now)
+            ]
+        )
+
+    eligible = pd.concat(eligible, ignore_index=True)
+
+    keys = [
+        "building_id",
+        "horizon_hours",
+        "origin_time_utc",
+        "target_time_utc"
     ]
 
-    comparison = recent.merge(
-        scorable[
-            ["building_id", "timestamp_utc", "demand_kw"]
-        ],
-        left_on=["building_id", "target_time_utc"],
-        right_on=["building_id", "timestamp_utc"],
+    matched = eligible.merge(
+        accepted,
+        on=keys,
         how="inner",
-        validate="many_to_one"
-    ).dropna(subset=["predicted_kw", "demand_kw"])
+        validate="one_to_one"
+    ).dropna(subset=["predicted_kw"])
 
-    comparison["absolute_error"] = abs(
-        comparison["predicted_kw"] - comparison["demand_kw"]
-    )
+    matched["absolute_error"] = (
+        matched["predicted_kw"] - matched["demand_kw"]
+    ).abs()
 
-    comparison["squared_error"] = (
-        comparison["predicted_kw"] - comparison["demand_kw"]
-    ) ** 2
+    matched["squared_error"] = matched["absolute_error"] ** 2
 
-    results = comparison.groupby(
+    results = matched.groupby(
         ["building_id", "horizon_hours"]
     ).agg(
         MAE=("absolute_error", "mean"),
-        RMSE=("squared_error", lambda x: np.sqrt(x.mean())),
+        RMSE=("squared_error", lambda values: values.mean() ** 0.5),
         Scored=("absolute_error", "count")
     ).reset_index()
 
-    results["building_id"] = results["building_id"].map(
-        {v: k for k, v in BUILDINGS.items()}
-    )
+    results["building_id"] = results["building_id"].map(NAMES)
 
     results = results.rename(columns={
         "building_id": "Building",
-        "horizon_hours": "Horizon (Hours)",
+        "horizon_hours": "Horizon (hours)",
         "MAE": "MAE (kW)",
-        "RMSE": "RMSE (kW)",
-        "Scored": "Evaluated Predictions"
+        "RMSE": "RMSE (kW)"
     })
 
-    return comparison, results
+    return matched, results, len(eligible)
 
 
-# 6. Dashboard controls
+# Retrieve API submission deadline
+
+@st.cache_data(ttl=60)
+def api_deadline():
+
+    key = os.getenv("ENERGY_API_KEY")
+
+    if not key:
+        return None
+
+    try:
+        from energy_pipeline.api import ApiClient, decode
+
+        status = decode(
+            ApiClient(key, attempts=1, timeout=5).get("/v1/status")
+        )
+
+        return pd.to_datetime(
+            status["forecast_round"]["deadline"], utc=True
+        )
+
+    except Exception:
+        return None
+
+
+# Plot electricity demand
+
+def plot_demand(title, traces):
+
+    fig = go.Figure()
+
+    for frame, time_col, value_col, name, color in traces:
+
+        fig.add_trace(go.Scatter(
+            x=frame[time_col],
+            y=frame[value_col],
+            name=name,
+            mode="lines",
+            line={"color": color}
+        ))
+
+    fig.update_layout(
+        title=title,
+        xaxis_title="Time (UTC)",
+        yaxis_title="Demand (kW)",
+        margin=dict(t=45, b=40, l=40, r=20)
+    )
+
+    st.plotly_chart(fig, width="stretch")
+
+
+# Dashboard controls
 
 st.title("University of Delaware Energy Forecasting")
-
-st.caption(
-    "MATH 637 Final Project | Campus Electricity Demand"
-)
+st.caption("MATH 637 Final Project | Campus Electricity Demand")
 
 st.sidebar.header("Dashboard Controls")
 
 building_name = st.sidebar.selectbox(
-    "Building", list(BUILDINGS.keys())
+    "Building", list(BUILDINGS)
 )
 
-building_id = BUILDINGS[building_name]
+building = BUILDINGS[building_name]
 
-history_days = st.sidebar.selectbox(
+days = st.sidebar.selectbox(
     "Historical Range (Days)",
     [1, 3, 7, 14, 30],
     index=2
 )
 
-forecast_hours = st.sidebar.slider(
+hours = st.sidebar.slider(
     "Model Forecast Horizon (Hours)",
-    min_value=1,
-    max_value=168,
-    value=24
-)
-
-demo_mode = st.sidebar.checkbox(
-    "Demonstration Mode",
-    value=not DB_PATH.exists()
+    1, 168, 24
 )
 
 if st.sidebar.button("Refresh Data"):
@@ -260,50 +293,41 @@ if st.sidebar.button("Refresh Data"):
     st.rerun()
 
 
-# 7. Dashboard interface
-# Automatically updates every 60 seconds
+# Dashboard
 
 @st.fragment(run_every="60s")
 def dashboard():
 
-    now = pd.Timestamp.now(tz="UTC")
+    as_of = os.getenv("ENERGY_DASHBOARD_AS_OF")
+
+    now = (
+        pd.to_datetime(as_of, utc=True)
+        if as_of else pd.Timestamp.now(tz="UTC")
+    )
+
+    if as_of:
+        st.warning(
+            f"Historical test preview — not live data. "
+            f"Cutoff: {now:%Y-%m-%d %H:%M} UTC"
+        )
 
     try:
-
-        if demo_mode:
-            actual, accepted, errors = demo_data()
-        else:
-            actual, accepted, errors = load_data()
+        actual, accepted, errors, collection = load_data()
 
     except Exception as error:
-
         st.error(f"Database unavailable: {error}")
         return
 
-    if demo_mode:
-        st.warning(
-            "DEMONSTRATION MODE: All displayed "
-            "predictions and readings are simulated."
+    actual = actual[actual["timestamp_utc"] <= now]
+    accepted = accepted[accepted["submitted_at_utc"] <= now]
+
+    history = actual[
+        (actual["building_id"] == building)
+        & (
+            actual["timestamp_utc"]
+            >= now - pd.Timedelta(days=days)
         )
-
-    building_data = actual[
-        actual["building_id"] == building_id
-    ].dropna(subset=["demand_kw"])
-
-    building_data = building_data.sort_values(
-        "timestamp_utc"
-    )
-
-    if building_data.empty:
-        st.warning("No demand readings available.")
-        return
-
-    latest_time = building_data["timestamp_utc"].max()
-
-    history = building_data[
-        building_data["timestamp_utc"]
-        >= latest_time - pd.Timedelta(days=history_days)
-    ]
+    ].dropna(subset=["demand_kw"]).sort_values("timestamp_utc")
 
     overview, forecasts, accuracy, status = st.tabs([
         "Overview",
@@ -313,218 +337,147 @@ def dashboard():
     ])
 
 
-    # Overview tab
+    # Overview
 
     with overview:
 
         st.header(building_name)
 
-        c1, c2, c3 = st.columns(3)
+        if history.empty:
+            st.info("No readings available for the selected period.")
 
-        c1.metric(
-            "Latest Demand",
-            f"{history['demand_kw'].iloc[-1]:.2f} kW"
-        )
+        else:
 
-        c2.metric(
-            "Average Demand",
-            f"{history['demand_kw'].mean():.2f} kW"
-        )
+            a, b, c = st.columns(3)
 
-        c3.metric(
-            "Peak Demand",
-            f"{history['demand_kw'].max():.2f} kW"
-        )
+            a.metric(
+                "Latest Demand",
+                f"{history['demand_kw'].iloc[-1]:.2f} kW"
+            )
 
-        fig = go.Figure()
+            b.metric(
+                "Average Demand",
+                f"{history['demand_kw'].mean():.2f} kW"
+            )
 
-        fig.add_trace(go.Scatter(
-            x=history["timestamp_utc"],
-            y=history["demand_kw"],
-            name="Actual Demand",
-            line=dict(color=BLUE)
-        ))
+            c.metric(
+                "Peak Demand",
+                f"{history['demand_kw'].max():.2f} kW"
+            )
 
-        fig.update_layout(
-            title="Historical Electricity Demand",
-            xaxis_title="Time (UTC)",
-            yaxis_title="Demand (kW)"
-        )
-
-        st.plotly_chart(fig, width="stretch")
+            plot_demand(
+                "Historical Electricity Demand",
+                [
+                    (history, "timestamp_utc", "demand_kw",
+                     "Actual Demand", BLUE)
+                ]
+            )
 
 
-    # Forecasts tab
+    # Forecasts
 
     with forecasts:
 
         st.header(f"{building_name} Forecast")
 
-        st.subheader(
-            f"Model Forecast: Next {forecast_hours} Hours"
-        )
-
         try:
 
-            if demo_mode:
-
-                future_times = pd.date_range(
-                    start=now.ceil("h"),
-                    periods=forecast_hours,
-                    freq="h"
-                )
-
-                base = history["demand_kw"].mean()
-
-                future = pd.DataFrame({
-                    "target_time_utc": future_times,
-                    "predicted_kw": (
-                        base + 25 * np.sin(
-                            np.arange(forecast_hours)
-                            * 2 * np.pi / 24
-                        )
-                    )
-                })
-
-            else:
-
-                future = load_model_forecast()
-
-                if not future.empty:
-
-                    future = future[
-                        (future["building_id"] == building_id)
-                        & (future["target_time_utc"] >= now)
-                        & (future["target_time_utc"] <=
-                           now + pd.Timedelta(hours=forecast_hours))
-                    ].sort_values("target_time_utc")
+            future = load_forecasts(building, hours, now)
 
             if future.empty:
-
-                st.info(
-                    "Extended model forecasts are not "
-                    "available from the backend yet."
-                )
+                st.info("Extended model forecasts are unavailable.")
 
             else:
 
-                fig = go.Figure()
-
-                fig.add_trace(go.Scatter(
-                    x=future["target_time_utc"],
-                    y=future["predicted_kw"],
-                    name="Model Forecast",
-                    line=dict(color=GOLD)
-                ))
-
-                fig.update_layout(
-                    xaxis_title="Time (UTC)",
-                    yaxis_title="Predicted Demand (kW)"
+                st.caption(
+                    f"{len(future)} predictions | Forecast origin: "
+                    f"{future['origin_time_utc'].iloc[0]:%Y-%m-%d %H:%M} UTC"
                 )
 
-                st.plotly_chart(fig, width="stretch")
+                plot_demand(
+                    f"Model Forecast: {hours}-Hour Horizon",
+                    [
+                        (future, "target_time_utc", "predicted_kw",
+                         "Model Forecast", GOLD)
+                    ]
+                )
 
         except Exception as error:
-
             st.warning(f"Model forecast unavailable: {error}")
 
-        st.divider()
-
-        st.subheader(
-            "Simulated Submission Forecasts"
-            if demo_mode else "Accepted API Forecasts"
-        )
+        st.subheader("Accepted API Forecasts")
 
         horizon = st.radio(
-            "Accepted Forecast Horizon",
+            "Horizon",
             [6, 24],
-            format_func=lambda x: f"{x} Hours",
+            format_func=lambda h: f"{h} hours",
             horizontal=True
         )
 
         selected = accepted[
-            (accepted["building_id"] == building_id)
+            (accepted["building_id"] == building)
             & (accepted["horizon_hours"] == horizon)
-            & (accepted["target_time_utc"]
-               >= history["timestamp_utc"].min())
+            & (
+                accepted["target_time_utc"]
+                >= now - pd.Timedelta(days=days)
+            )
         ].sort_values("target_time_utc")
 
         if selected.empty:
-
-            st.info("No accepted forecasts available yet.")
+            st.info("No accepted forecasts available.")
 
         else:
 
-            fig = go.Figure()
+            plot_demand(
+                "Actual vs. Accepted Forecast",
+                [
+                    (history, "timestamp_utc", "demand_kw",
+                     "Actual Demand", BLUE),
 
-            fig.add_trace(go.Scatter(
-                x=history["timestamp_utc"],
-                y=history["demand_kw"],
-                name="Actual Demand",
-                line=dict(color=BLUE)
-            ))
-
-            fig.add_trace(go.Scatter(
-                x=selected["target_time_utc"],
-                y=selected["predicted_kw"],
-                name=(
-                    "Simulated Forecast" if demo_mode
-                    else "Accepted API Forecast"
-                ),
-                mode="lines+markers",
-                line=dict(color=GOLD, dash="dash")
-            ))
-
-            fig.update_layout(
-                title="Actual vs. Predicted Demand",
-                xaxis_title="Target Time (UTC)",
-                yaxis_title="Demand (kW)"
+                    (selected, "target_time_utc", "predicted_kw",
+                     "Accepted API Forecast", GOLD)
+                ]
             )
 
-            st.plotly_chart(fig, width="stretch")
 
-
-    # Model accuracy tab
+    # Model accuracy
 
     with accuracy:
 
         st.header("Model Performance")
 
-        start = now - pd.Timedelta(days=7)
-
         st.caption(
             f"Evaluation period (UTC): "
-            f"{start:%Y-%m-%d %H:%M} to "
-            f"{now:%Y-%m-%d %H:%M}"
+            f"{now - pd.Timedelta(days=7):%Y-%m-%d %H:%M}"
+            f" to {now:%Y-%m-%d %H:%M}"
         )
 
         try:
 
-            comparison, results = evaluate_forecasts(
+            matched, results, eligible = evaluate(
                 actual, accepted, now
             )
 
-            c1, c2, c3 = st.columns(3)
+            a, b, c = st.columns(3)
 
-            c1.metric(
+            a.metric(
                 "MAE",
-                f"{comparison['absolute_error'].mean():.2f} kW"
-                if not comparison.empty else "Unavailable"
+                f"{matched['absolute_error'].mean():.2f} kW"
+                if len(matched) else "N/A"
             )
 
-            c2.metric(
+            b.metric(
                 "RMSE",
-                f"{np.sqrt(comparison['squared_error'].mean()):.2f} kW"
-                if not comparison.empty else "Unavailable"
+                f"{matched['squared_error'].mean() ** 0.5:.2f} kW"
+                if len(matched) else "N/A"
             )
 
-            c3.metric(
-                "Evaluated Predictions",
-                len(comparison)
+            c.metric(
+                "Locally Scored Predictions",
+                len(matched)
             )
 
             if not results.empty:
-
                 st.dataframe(
                     results.round(2),
                     hide_index=True,
@@ -532,99 +485,97 @@ def dashboard():
                 )
 
             else:
+                st.info("No evaluated forecasts available.")
 
-                st.info("No evaluated forecasts available yet.")
+            st.metric(
+                "Estimated Local Submission Coverage",
+                f"{100 * len(matched) / eligible:.1f}%"
+                if eligible else "N/A"
+            )
 
             st.caption(
-                "Local accuracy calculations using "
-                "scorable readings. Lower errors are better."
+                f"{len(matched)} of {eligible} locally scorable targets. "
+                "Official evaluation may differ."
             )
 
         except Exception as error:
-
             st.warning(f"Accuracy unavailable: {error}")
 
-        st.subheader("Submission Coverage")
-
-        st.metric(
-            "Official Submission Coverage",
-            "Unavailable"
-        )
-
-        st.caption(
-            "Official coverage and scored prediction counts "
-            "require the API's evaluated-target information."
-        )
-
         st.link_button(
-            "View Official Scoreboard",
+            "Official Scoreboard",
             "https://math637-scoreboard.dominique637.workers.dev"
         )
 
 
-    # System status tab
+    # System status
 
     with status:
 
         st.header("System Status")
 
-        if demo_mode:
-            st.info("Data source: Demonstration")
-        else:
-            st.success("Data source: SQLite database")
+        latest = actual["timestamp_utc"].max()
 
-        c1, c2 = st.columns(2)
-
-        c1.metric(
-            "Latest Reading (UTC)",
-            actual["timestamp_utc"].max().strftime(
-                "%Y-%m-%d %H:%M"
-            )
+        st.write(
+            "Latest reading (UTC):",
+            latest if pd.notna(latest) else "Unavailable"
         )
 
-        c2.metric(
-            "Total Observations",
-            len(actual)
-        )
-
-        if demo_mode:
-
-            st.write(
-                "Latest accepted submission: "
-                "Not applicable in demonstration mode"
-            )
-
-        elif accepted.empty:
-
-            st.write(
-                "Latest accepted submission: None"
-            )
-
-        else:
+        if not accepted.empty:
 
             st.write(
                 "Latest accepted submission (UTC):",
                 accepted["submitted_at_utc"].max()
             )
 
-        next_deadline = now.floor("h") + pd.Timedelta(hours=1)
+        else:
+            st.write("Latest accepted submission: None")
 
-        st.write(
-            "Estimated next submission deadline (UTC):",
-            next_deadline.strftime("%Y-%m-%d %H:%M")
-        )
+        deadline = None if as_of else api_deadline()
 
-        st.caption(
-            "Estimated from the hourly schedule; "
-            "the API determines the authoritative deadline."
-        )
+        if deadline is None:
+
+            deadline = now.floor("h") + pd.Timedelta(hours=1)
+
+            st.write(
+                "Estimated next deadline (UTC):",
+                deadline
+            )
+
+        else:
+
+            st.write(
+                "Next API submission deadline (UTC):",
+                deadline
+            )
+
+        if not as_of:
+
+            if not collection.empty:
+
+                st.write(
+                    "Last nonempty collection (UTC):",
+                    collection["updated_at_utc"].iloc[0]
+                )
+
+            if (
+                pd.notna(latest)
+                and now - latest > pd.Timedelta(minutes=30)
+            ):
+                st.warning(
+                    "Latest electricity reading is more than "
+                    "30 minutes old."
+                )
 
         st.subheader("Recent Submission Errors")
 
-        if demo_mode:
-            st.info("Submission errors unavailable in demo mode.")
+        if as_of:
+            st.info(
+                "Live errors are not evaluated in historical test mode."
+            )
+
         elif errors.empty:
-            st.success("No recorded submission attempt errors.")
+            st.info("No recorded submission attempt errors.")
+
         else:
             st.dataframe(
                 errors,
@@ -632,22 +583,45 @@ def dashboard():
                 width="stretch"
             )
 
-        st.write(
-            "Collection errors: Awaiting backend integration"
-        )
+        st.subheader("Recent Collection Errors")
+
+        if as_of:
+
+            st.info(
+                "Live collection logs are unavailable "
+                "in historical test mode."
+            )
+
+        elif LOG_PATH.is_file():
+
+            try:
+
+                with LOG_PATH.open(
+                    encoding="utf-8",
+                    errors="replace"
+                ) as file:
+
+                    lines = deque(file, maxlen=20)
+
+                if lines:
+                    st.code("".join(lines))
+
+                else:
+                    st.info("No errors in the exported log.")
+
+            except OSError as error:
+                st.warning(f"Cannot read collection log: {error}")
+
+        else:
+
+            st.info(
+                "Collection error log has not been exported "
+                "by the server."
+            )
 
         st.caption(
-            f"Dashboard refreshed: {now:%H:%M:%S} UTC"
+            f"Refreshed: {pd.Timestamp.now(tz='UTC'):%H:%M:%S} UTC"
         )
 
 
-# 8. Run dashboard
-
 dashboard()
-
-st.divider()
-
-st.caption(
-    "University of Delaware | MATH 637 | "
-    "Campus Electricity Forecasting"
-)
