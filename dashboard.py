@@ -7,6 +7,7 @@ from pathlib import Path
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
+import subprocess
 
 st.set_page_config(
     page_title="UD Energy Forecasting",
@@ -584,6 +585,62 @@ def dashboard():
             )
 
         st.subheader("Recent Collection Errors")
+
+        try:
+            result = subprocess.run(
+                [
+                    "systemctl",
+                    "show",
+                    "math637-collector",
+                    "--property=ActiveState,SubState,Result,ExecMainStatus",
+                    "--no-pager",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=True,
+            )
+
+            collector_status = dict(
+                line.split("=", 1)
+                for line in result.stdout.splitlines()
+                if "=" in line
+            )
+
+            state = collector_status.get("ActiveState", "unknown")
+            outcome = collector_status.get("Result", "unknown")
+            exit_status = collector_status.get("ExecMainStatus", "unknown")
+
+            if state == "failed":
+                st.error(
+                    f"Collection service failed. "
+                    f"Result: {outcome}. "
+                    f"Exit status: {exit_status}."
+                )
+            elif state == "active":
+                st.success("Collection service is running.")
+            else:
+                st.warning(f"Collection service status: {state}")
+
+        except (OSError, subprocess.SubprocessError) as error:
+            st.warning(f"Collection service status unavailable: {error}")
+
+        if LOG_PATH.is_file():
+            try:
+                with LOG_PATH.open(
+                    encoding="utf-8", errors="replace"
+                ) as file:
+                    lines = deque(file, maxlen=20)
+
+                if lines:
+                    st.code("".join(lines))
+                else:
+                    st.info("No errors in the exported collection log.")
+
+            except OSError as error:
+                st.warning(f"Cannot read collection log: {error}")
+        else:
+            st.info("Detailed collection logs are unavailable.")
 
         if as_of:
 
