@@ -1,5 +1,6 @@
 import os
 import sqlite3
+import subprocess
 from collections import deque
 from contextlib import closing
 from pathlib import Path
@@ -7,13 +8,14 @@ from pathlib import Path
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
-import subprocess
+
 
 st.set_page_config(
     page_title="UD Energy Forecasting",
     page_icon="⚡",
     layout="wide"
 )
+
 
 # Configuration
 
@@ -41,6 +43,7 @@ BUILDINGS = {
 }
 
 NAMES = {value: name for name, value in BUILDINGS.items()}
+
 BLUE, GOLD = "#00539F", "#FFD200"
 
 
@@ -127,6 +130,7 @@ def load_forecasts(building, hours, now):
     ]
 
     if not forecasts.empty:
+
         latest_origin = forecasts["origin_time_utc"].max()
 
         forecasts = forecasts[
@@ -192,13 +196,18 @@ def evaluate(actual, accepted, now):
         matched["predicted_kw"] - matched["demand_kw"]
     ).abs()
 
-    matched["squared_error"] = matched["absolute_error"] ** 2
+    matched["squared_error"] = (
+        matched["absolute_error"] ** 2
+    )
 
     results = matched.groupby(
         ["building_id", "horizon_hours"]
     ).agg(
         MAE=("absolute_error", "mean"),
-        RMSE=("squared_error", lambda values: values.mean() ** 0.5),
+        RMSE=(
+            "squared_error",
+            lambda values: values.mean() ** 0.5
+        ),
         Scored=("absolute_error", "count")
     ).reset_index()
 
@@ -225,14 +234,20 @@ def api_deadline():
         return None
 
     try:
+
         from energy_pipeline.api import ApiClient, decode
 
         status = decode(
-            ApiClient(key, attempts=1, timeout=5).get("/v1/status")
+            ApiClient(
+                key,
+                attempts=1,
+                timeout=5
+            ).get("/v1/status")
         )
 
         return pd.to_datetime(
-            status["forecast_round"]["deadline"], utc=True
+            status["forecast_round"]["deadline"],
+            utc=True
         )
 
     except Exception:
@@ -268,12 +283,14 @@ def plot_demand(title, traces):
 # Dashboard controls
 
 st.title("University of Delaware Energy Forecasting")
+
 st.caption("MATH 637 Final Project | Campus Electricity Demand")
 
 st.sidebar.header("Dashboard Controls")
 
 building_name = st.sidebar.selectbox(
-    "Building", list(BUILDINGS)
+    "Building",
+    list(BUILDINGS)
 )
 
 building = BUILDINGS[building_name]
@@ -313,14 +330,21 @@ def dashboard():
         )
 
     try:
+
         actual, accepted, errors, collection = load_data()
 
     except Exception as error:
+
         st.error(f"Database unavailable: {error}")
         return
 
-    actual = actual[actual["timestamp_utc"] <= now]
-    accepted = accepted[accepted["submitted_at_utc"] <= now]
+    actual = actual[
+        actual["timestamp_utc"] <= now
+    ]
+
+    accepted = accepted[
+        accepted["submitted_at_utc"] <= now
+    ]
 
     history = actual[
         (actual["building_id"] == building)
@@ -328,7 +352,9 @@ def dashboard():
             actual["timestamp_utc"]
             >= now - pd.Timedelta(days=days)
         )
-    ].dropna(subset=["demand_kw"]).sort_values("timestamp_utc")
+    ].dropna(
+        subset=["demand_kw"]
+    ).sort_values("timestamp_utc")
 
     overview, forecasts, accuracy, status = st.tabs([
         "Overview",
@@ -345,7 +371,10 @@ def dashboard():
         st.header(building_name)
 
         if history.empty:
-            st.info("No readings available for the selected period.")
+
+            st.info(
+                "No readings available for the selected period."
+            )
 
         else:
 
@@ -369,8 +398,13 @@ def dashboard():
             plot_demand(
                 "Historical Electricity Demand",
                 [
-                    (history, "timestamp_utc", "demand_kw",
-                     "Actual Demand", BLUE)
+                    (
+                        history,
+                        "timestamp_utc",
+                        "demand_kw",
+                        "Actual Demand",
+                        BLUE
+                    )
                 ]
             )
 
@@ -386,7 +420,10 @@ def dashboard():
             future = load_forecasts(building, hours, now)
 
             if future.empty:
-                st.info("Extended model forecasts are unavailable.")
+
+                st.info(
+                    "Extended model forecasts are unavailable."
+                )
 
             else:
 
@@ -398,12 +435,18 @@ def dashboard():
                 plot_demand(
                     f"Model Forecast: {hours}-Hour Horizon",
                     [
-                        (future, "target_time_utc", "predicted_kw",
-                         "Model Forecast", GOLD)
+                        (
+                            future,
+                            "target_time_utc",
+                            "predicted_kw",
+                            "Model Forecast",
+                            GOLD
+                        )
                     ]
                 )
 
         except Exception as error:
+
             st.warning(f"Model forecast unavailable: {error}")
 
         st.subheader("Accepted API Forecasts")
@@ -425,6 +468,7 @@ def dashboard():
         ].sort_values("target_time_utc")
 
         if selected.empty:
+
             st.info("No accepted forecasts available.")
 
         else:
@@ -432,11 +476,20 @@ def dashboard():
             plot_demand(
                 "Actual vs. Accepted Forecast",
                 [
-                    (history, "timestamp_utc", "demand_kw",
-                     "Actual Demand", BLUE),
-
-                    (selected, "target_time_utc", "predicted_kw",
-                     "Accepted API Forecast", GOLD)
+                    (
+                        history,
+                        "timestamp_utc",
+                        "demand_kw",
+                        "Actual Demand",
+                        BLUE
+                    ),
+                    (
+                        selected,
+                        "target_time_utc",
+                        "predicted_kw",
+                        "Accepted API Forecast",
+                        GOLD
+                    )
                 ]
             )
 
@@ -479,6 +532,7 @@ def dashboard():
             )
 
             if not results.empty:
+
                 st.dataframe(
                     results.round(2),
                     hide_index=True,
@@ -486,6 +540,7 @@ def dashboard():
                 )
 
             else:
+
                 st.info("No evaluated forecasts available.")
 
             st.metric(
@@ -500,6 +555,7 @@ def dashboard():
             )
 
         except Exception as error:
+
             st.warning(f"Accuracy unavailable: {error}")
 
         st.link_button(
@@ -529,6 +585,7 @@ def dashboard():
             )
 
         else:
+
             st.write("Latest accepted submission: None")
 
         deadline = None if as_of else api_deadline()
@@ -562,85 +619,39 @@ def dashboard():
                 pd.notna(latest)
                 and now - latest > pd.Timedelta(minutes=30)
             ):
+
                 st.warning(
                     "Latest electricity reading is more than "
                     "30 minutes old."
                 )
 
+
+        # Submission errors
+
         st.subheader("Recent Submission Errors")
 
         if as_of:
+
             st.info(
                 "Live errors are not evaluated in historical test mode."
             )
 
         elif errors.empty:
+
             st.info("No recorded submission attempt errors.")
 
         else:
+
             st.dataframe(
                 errors,
                 hide_index=True,
                 width="stretch"
             )
 
+
+        # Collection errors
+
         st.subheader("Recent Collection Errors")
-
-        try:
-            result = subprocess.run(
-                [
-                    "systemctl",
-                    "show",
-                    "math637-collector",
-                    "--property=ActiveState,SubState,Result,ExecMainStatus",
-                    "--no-pager",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                check=True,
-            )
-
-            collector_status = dict(
-                line.split("=", 1)
-                for line in result.stdout.splitlines()
-                if "=" in line
-            )
-
-            state = collector_status.get("ActiveState", "unknown")
-            outcome = collector_status.get("Result", "unknown")
-            exit_status = collector_status.get("ExecMainStatus", "unknown")
-
-            if state == "failed":
-                st.error(
-                    f"Collection service failed. "
-                    f"Result: {outcome}. "
-                    f"Exit status: {exit_status}."
-                )
-            elif state == "active":
-                st.success("Collection service is running.")
-            else:
-                st.warning(f"Collection service status: {state}")
-
-        except (OSError, subprocess.SubprocessError) as error:
-            st.warning(f"Collection service status unavailable: {error}")
-
-        if LOG_PATH.is_file():
-            try:
-                with LOG_PATH.open(
-                    encoding="utf-8", errors="replace"
-                ) as file:
-                    lines = deque(file, maxlen=20)
-
-                if lines:
-                    st.code("".join(lines))
-                else:
-                    st.info("No errors in the exported collection log.")
-
-            except OSError as error:
-                st.warning(f"Cannot read collection log: {error}")
-        else:
-            st.info("Detailed collection logs are unavailable.")
 
         if as_of:
 
@@ -649,32 +660,100 @@ def dashboard():
                 "in historical test mode."
             )
 
-        elif LOG_PATH.is_file():
+        else:
 
             try:
 
-                with LOG_PATH.open(
-                    encoding="utf-8",
-                    errors="replace"
-                ) as file:
+                result = subprocess.run(
+                    [
+                        "systemctl",
+                        "show",
+                        "math637-collector",
+                        "--property=ActiveState,SubState,Result,ExecMainStatus",
+                        "--no-pager"
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=True
+                )
 
-                    lines = deque(file, maxlen=20)
+                collector_status = dict(
+                    line.split("=", 1)
+                    for line in result.stdout.splitlines()
+                    if "=" in line
+                )
 
-                if lines:
-                    st.code("".join(lines))
+                state = collector_status.get(
+                    "ActiveState", "unknown"
+                )
+
+                outcome = collector_status.get(
+                    "Result", "unknown"
+                )
+
+                exit_status = collector_status.get(
+                    "ExecMainStatus", "unknown"
+                )
+
+                if state == "failed":
+
+                    st.error(
+                        f"Collection service failed. "
+                        f"Result: {outcome}. "
+                        f"Exit status: {exit_status}."
+                    )
+
+                elif state == "active":
+
+                    st.success(
+                        "Collection service is running."
+                    )
 
                 else:
-                    st.info("No errors in the exported log.")
 
-            except OSError as error:
-                st.warning(f"Cannot read collection log: {error}")
+                    st.warning(
+                        f"Collection service status: {state}"
+                    )
 
-        else:
+            except (OSError, subprocess.SubprocessError) as error:
 
-            st.info(
-                "Collection error log has not been exported "
-                "by the server."
-            )
+                st.warning(
+                    f"Collection service status unavailable: {error}"
+                )
+
+            if LOG_PATH.is_file():
+
+                try:
+
+                    with LOG_PATH.open(
+                        encoding="utf-8",
+                        errors="replace"
+                    ) as file:
+
+                        lines = deque(file, maxlen=20)
+
+                    if lines:
+
+                        st.code("".join(lines))
+
+                    else:
+
+                        st.info(
+                            "No errors in the exported collection log."
+                        )
+
+                except OSError as error:
+
+                    st.warning(
+                        f"Cannot read collection log: {error}"
+                    )
+
+            else:
+
+                st.info(
+                    "Detailed collection logs are unavailable."
+                )
 
         st.caption(
             f"Refreshed: {pd.Timestamp.now(tz='UTC'):%H:%M:%S} UTC"
