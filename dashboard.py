@@ -266,7 +266,7 @@ def plot_demand(title, traces):
             x=frame[time_col],
             y=frame[value_col],
             name=name,
-            mode="lines",
+            mode="markers" if len(frame) == 1 else "lines",
             line={"color": color}
         ))
 
